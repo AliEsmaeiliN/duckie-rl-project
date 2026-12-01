@@ -1,3 +1,4 @@
+import collections
 import functools
 import itertools
 import os
@@ -239,7 +240,9 @@ class Simulator(gym.Env):
         spawn_mode: str = "curriculum", # "perfect", "duckietown", or "curriculum"
         spawn_difficulty: float = 0.0,
         direction: str = "mixed",
-        margin_factor: int = 1
+        margin_factor: int = 1,
+        action_delay_ms: Tuple[float, float] = (0.0, 0.0),
+        recovery_spawn_max_deg: float = 25.0,
     ):
         """
 
@@ -263,6 +266,10 @@ class Simulator(gym.Env):
         :param randomize_maps_on_reset: If true, randomizes the map on reset (Slows down training)
         :param style: String that represent which tiles will be loaded. One of ["photos", "synthetic"]
         :param enable_leds: Enables LEDs drawing.
+        :param action_delay_ms: (min, max) delay in ms between a step's command and the motors
+            receiving it, sampled once per episode. Until then the previous commands keep driving.
+            (0, 0) is off. The real Duckiebot measures about 50-60 ms.
+        :param recovery_spawn_max_deg: largest heading error of the curriculum's recovery spawns
         """
         self.enable_leds = enable_leds
 
@@ -286,6 +293,11 @@ class Simulator(gym.Env):
         self.spawn_difficulty = spawn_difficulty
         self.direction = direction
         self.margin_factor = margin_factor
+        self.recovery_spawn_max_deg = recovery_spawn_max_deg
+        # actuation delay, see _motor_inputs
+        self.action_delay_ms = tuple(action_delay_ms)
+        self.action_delay = 0.0
+        self._motor_commands = collections.deque([(-math.inf, np.zeros(2))])
         # first initialize the RNG
         self.seed_value = seed
         #self.seed(seed=self.seed_value)
@@ -673,6 +685,11 @@ class Simulator(gym.Env):
         x0 = float(self.cur_pos[0])
         y0 = self.grid_height * self.road_tile_size - float(self.cur_pos[2])
         self.state = DB18Dynamics(x0, y0, float(self.cur_angle), trim=trim)
+
+        # Actuation delay for this episode; the wheels start from rest
+        lo, hi = self.action_delay_ms
+        self.action_delay = (self.np_random.uniform(lo, hi) if hi > lo else lo) / 1000.0
+        self._motor_commands = collections.deque([(-math.inf, np.zeros(2))])
 
         #logger.info(f"Starting at {self.cur_pos} {self.cur_angle}")
 
@@ -1627,8 +1644,8 @@ class Simulator(gym.Env):
         current_step_action = np.array(action)
         # Actions could be a Python list
         action = np.array(action)
-        for _ in range(self.frame_skip):
-            self.update_physics(action)
+        for frame_action in self._motor_inputs(action):
+            self.update_physics(frame_action)
 
         # Generate the current camera image
         obs = self.render_obs()
@@ -1642,6 +1659,38 @@ class Simulator(gym.Env):
         #    misc["final_observation"] = obs
         
         return obs, d.reward, d.done, d.truncated, misc
+
+    def _motor_inputs(self, action: np.ndarray) -> List[np.ndarray]:
+        """
+        Motor input for each physics frame of this step. The command reaches the motors
+        self.action_delay seconds after the observation it answers, which may be several
+        frames or steps later. Until then the earlier commands keep driving. A frame in
+        which the command switches gets the time-weighted mean of the commands active
+        during it. The DB18 model is linear in its inputs, so this matches switching
+        mid-frame to first order.
+        """
+        if self.action_delay <= 0.0:
+            return [action] * self.frame_skip
+
+        dt = self.delta_time
+        t = self.timestamp
+        commands = self._motor_commands  # (activation time, command), oldest first
+        commands.append((t + self.action_delay, action))
+        inputs = []
+        for k in range(self.frame_skip):
+            t0, t1 = t + k * dt, t + (k + 1) * dt
+            # commands[0] is the one active at t0; drop those already superseded
+            while len(commands) > 1 and commands[1][0] <= t0:
+                commands.popleft()
+            total, start = np.zeros(2), t0
+            for i, (_, cmd) in enumerate(commands):
+                end = min(commands[i + 1][0], t1) if i + 1 < len(commands) else t1
+                total += (end - start) * cmd
+                start = end
+                if end >= t1:
+                    break
+            inputs.append(total / dt)
+        return inputs
 
     def _compute_done_reward(self, action) -> DoneRewardInfo:
         # If the agent is not in a valid pose (on drivable tiles)
@@ -2107,7 +2156,7 @@ class Simulator(gym.Env):
 
         else:
             sign  = self.np_random.choice([-1, 1])  
-            angle = curve_angle + sign * np.deg2rad(self.np_random.uniform(10, 25))
+            angle = curve_angle + sign * np.deg2rad(self.np_random.uniform(10, self.recovery_spawn_max_deg))
             pos   = base_pos + perp * self.np_random.uniform(0.08, 0.13)
 
         if self._valid_pose(pos, angle):

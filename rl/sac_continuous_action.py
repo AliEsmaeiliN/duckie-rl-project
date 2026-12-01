@@ -289,7 +289,9 @@ if __name__ == "__main__":
             motion_blur=args.motion_blur, 
             latency_rand=args.action_latency, 
             jerk_penalty=args.jerk_penalty, 
-            preprocessing=args.preprocessing, 
+            preprocessing=args.preprocessing,
+            action_delay_ms=args.action_delay_ms,
+            recovery_spawn_max_deg=args.recovery_spawn_max_deg,
             **active_env_params
         ) for i in range(args.num_envs)
     ], async_envs=args.async_envs)

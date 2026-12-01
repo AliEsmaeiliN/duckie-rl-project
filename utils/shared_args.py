@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Tuple
 
 @dataclass
 class SharedDuckieArgs:
@@ -64,6 +64,11 @@ class SharedDuckieArgs:
     """Simulates the blur from the moving duckiebot"""
     action_latency: bool = False
     """Simulates the action latency from the duckiebot"""
+    action_delay_ms: Tuple[float, float] = (0.0, 0.0)
+    """(min, max) actuation delay in ms for the training envs, sampled per episode and modelled inside the
+    step (sub-frame). The real Duckiebot measures ~50-60 ms. (0, 0) is off. Stacks with --action-latency"""
+    recovery_spawn_max_deg: float = 25.0
+    """largest heading error (deg) of the curriculum's recovery spawns, which start once spawn difficulty > 0.5"""
     ema: bool = False
     """Use EMA action smoothing"""
     eval_ema: Optional[bool] = None
