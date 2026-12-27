@@ -29,7 +29,10 @@ class SharedDuckieArgs:
     start_evaluation: int = 5e5
     eval_model: bool = True
     save_model: bool = True
-    save_interval: int = 50000
+    save_interval: int = 20000
+    """every this many steps, save an actor-only checkpoint to runs/<run>/models/checkpoints/
+    (~2.7 MB at 84x84, 0.35 MB at 42x42), e.g. to evaluate the run along its training in the
+    Duckiematrix. 0 turns it off"""
     version: int = 0
     
     # --- Shared Off-Policy RL Hyperparameters ---
@@ -58,6 +61,11 @@ class SharedDuckieArgs:
     """Choosing the direction of the loop. CW, CCW or mixed"""
     curriculum_randomization: bool = True
     """Activating the randomizations gradually based on curriculum learning"""
+    randomization_unlock_step: Optional[int] = None
+    """with curriculum randomization: unlock the randomizations at this step even if the perfect-eval
+    gate (risk-adjusted score >= 450) hasn't fired yet. None keeps the gate as the only trigger"""
+    downscaled: bool = False
+    """42x42 observations instead of 84x84 (the deploy pipeline must resize to match)"""
 
     # --- Wrapper Configuration ---
     motion_blur: bool = False
@@ -82,7 +90,7 @@ class SharedDuckieArgs:
     preprocessing_eval: Optional[bool] = None
     """Override preprocessing for evaluation. If None, inherits the training setting."""
     reward_type: str = "unf"
-    """The target reward wrapper to deploy: unf or unfl"""
+    """reward function, a key of REWARDS in utils/wrappers/reward_wrappers.py: unf, unfa, unf1, unf2, unf3 or adp"""
 
 
 def pick_device(use_gpu: bool = True):

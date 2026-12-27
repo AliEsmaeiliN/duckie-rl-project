@@ -1,98 +1,22 @@
 import gymnasium as gym
 import numpy as np
 
-class DtRewardWrapper(gym.RewardWrapper):
-    def __init__(self, env):
-        super().__init__(env)
+# Lane-following rewards, selected with --reward-type through REWARDS below. In all of them d is
+# the signed offset from the right-lane centre (m), angle the heading error to the lane tangent
+# and v the speed (m/s, 0.56 at full throttle). An invalid pose (the simulator's -1000) ends the
+# episode with -10 (adp: -20).
 
-    def reward(self, reward):
-        if reward == -1000:
-            reward = -15.0
-
-        return reward
-
-class AdaptiveRewardWrapper(gym.RewardWrapper):
-    def __init__(self, env):
-        super().__init__(env)
-        self.WRONG_LANE_LIMIT = - 0.12
-
-    def reward(self, reward):
-
-        if reward == -1000:
-            return -20
-
-        # Get internal simulator state for custom math
-        sim = self.env.unwrapped 
-        pos = sim.cur_pos
-        angle = sim.cur_angle
-        speed = sim.speed
-        
-        try:
-            lp = sim.get_lane_pos2(pos, angle)
-        except Exception:
-            return -10.0 
-        
-            
-        # Asymmetric Logic
-        coords = sim.get_grid_coords(pos) #
-        tile = sim._get_tile(*coords) #
-        tile_kind = tile["kind"] if tile else ""
-        direction = sim.episode_dir
-
-        # Lookahead Logic
-        lookahead_dist = 0.1 
-        dir_vec = np.array([np.cos(angle), 0, -np.sin(angle)]) # Based on get_dir_vec
-        lookahead_pos = pos + dir_vec * lookahead_dist
-        
-        look_coords = sim.get_grid_coords(lookahead_pos)
-        look_tile = sim._get_tile(*look_coords)
-        look_kind = look_tile["kind"] if look_tile else ""
-
-        in_curve = "curve" in tile_kind
-        approaching_curve = "curve" in look_kind
-        in_danger_zone = (direction == "CW") and (approaching_curve or in_curve)
-
-
-
-        if in_danger_zone:
-            # Special "Stabilization" Values
-            speed_coeff = 1.0
-            dist_coeff = -15.0
-            target_offset = 0.05
-            alignment_k = 5.0
-        else:
-            # "Race Mode" for straights
-            speed_coeff = 2.5
-            dist_coeff = -10.0
-            target_offset = 0.0
-            alignment_k = 2.0
-        
-        if speed < 0.05:
-            reward_speed = -1
-        else:
-            reward_speed = speed_coeff * speed * lp.dot_dir
-
-
-        reward_alignment = 0.5 + np.exp(alignment_k * (lp.dot_dir - 1.0)) # tanh like behaviour to add a higher gradint near 1
-
-        if lp.dist < self.WRONG_LANE_LIMIT:
-            dist_coeff = -50
-
-        reward_distance = dist_coeff * (lp.dist + target_offset) ** 2
-            
-        reward_angle = -0.03 * np.abs(lp.angle_deg)
-        
-        reward_survival = 2
-
-        total_reward = reward_speed + reward_alignment + reward_distance + reward_angle  + reward_survival
- 
-        return total_reward
-    
 
 class UnifiedReward(gym.RewardWrapper):
+    """
+    `unf`, the thesis's best reward (SAC + unf drove 100% of the real-robot loops):
+      speed     2 * v * dot_dir            ~1.1 at full speed
+      centring  -4 * (|d| / 0.2)^2         0.04 at 2 cm, 0.16 at 4 cm, 1.0 at 10 cm
+      survival  +1 when moving (> 0.05 m/s), -1 when stopped
+    """
     def __init__(self, env, target_offset= -0.02):
         super().__init__(env)
-        self.target_offset = 0 
+        self.target_offset = 0
         self.wrong_lane_limit = 0.2
         self.max_expected_angle = 30.0
 
@@ -100,63 +24,77 @@ class UnifiedReward(gym.RewardWrapper):
 
         if reward == -1000:
             return -10
-        
+
         sim = self.env.unwrapped
         try:
             lp = sim.get_lane_pos2(sim.cur_pos, sim.cur_angle)
         except Exception:
-            return -10.0 
+            return -10.0
 
         v = sim.speed
         reward_speed = 2.0 * v * lp.dot_dir
-        
-        
+
+
         normalized = np.clip(np.abs(lp.dist - self.target_offset) / np.abs(self.wrong_lane_limit), 0.0, 1.0)
         reward_distance = -4 * normalized**2
-        
+
         reward_survival = 1.0 if v > 0.05 else -1.0
-        
+
         return reward_speed + reward_distance + reward_survival
-    
-class UnifiedRewardv1(gym.RewardWrapper):
-    def __init__(self, env):
+
+
+class UnifiedAccuracyReward(gym.RewardWrapper):
+    """
+    `unfa`: unf with the speed term paid only for accurate driving, so lane accuracy and heading
+    count for more than speed.
+
+    unf charges only 0.04/step for driving 2 cm off-centre against 1.1/step for full speed, and
+    nothing for heading beyond the cos(angle) in its speed term (3% at 15 deg), so the fastest
+    line through a curve wins even when it drifts toward the lines. Here the speed term is
+    scaled by
+
+        accuracy = exp(-(d / lane_scale)^2) * exp(-(angle / heading_scale)^2)
+
+    which is 1 when centred and aligned. With lane_scale 4 cm (the body reaches the yellow line
+    ~3 cm and the white one ~4 cm off-centre) and heading_scale 15 deg, the speed term keeps 78%
+    at 2 cm, 37% at 4 cm, 64% at 10 deg and 17% at 20 deg. Slowing down pays when it buys
+    accuracy: centred and aligned at 70% speed earns 1.78/step, full speed 2 cm and 10 deg off
+    1.51 (unf: 1.78 vs 2.06). Centring, survival and the crash return are unf's, and a centred,
+    aligned lap scores as with unf, so the two compare directly.
+    """
+    def __init__(self, env, k_speed=2.0, lane_scale=0.04, heading_scale_deg=15.0):
         super().__init__(env)
-        self.deadzone = 0.02
-        self.max_lane_deviation = 0.2
+        self.k_speed = k_speed
+        self.lane_scale = lane_scale
+        self.heading_scale_deg = heading_scale_deg
+        self.wrong_lane_limit = 0.2
 
     def reward(self, reward):
-
         if reward == -1000:
-            return -10
-        
+            return -10.0
+
         sim = self.env.unwrapped
         try:
             lp = sim.get_lane_pos2(sim.cur_pos, sim.cur_angle)
         except Exception:
-            return -10.0 
+            return -10.0
 
         v = sim.speed
+        accuracy = np.exp(-(lp.dist / self.lane_scale) ** 2 - (lp.angle_deg / self.heading_scale_deg) ** 2)
+        reward_speed = self.k_speed * v * lp.dot_dir * accuracy
 
-        cross_track_error = np.abs(lp.dist)
+        normalized = np.clip(np.abs(lp.dist) / self.wrong_lane_limit, 0.0, 1.0)
+        reward_distance = -4 * normalized ** 2
 
-        reward_progress = 1.5 * v * lp.dot_dir if v > 0.05 else -0.5
-        
-        
-        if cross_track_error <= self.deadzone:
-            reward_distance = 0.0
-        else:
-            effective_error = cross_track_error - self.deadzone
-            normalized_error = np.clip(effective_error / self.max_lane_deviation, 0.0, 1.0)
-            
-            reward_distance = -5.0 * (1.0 - np.exp(-5.0 * (normalized_error ** 2)))
+        reward_survival = 1.0 if v > 0.05 else -1.0
 
-        reward_heading = -2.0 * (1.0 - lp.dot_dir)
+        return reward_speed + reward_distance + reward_survival
 
-        reward_survival = 1.0
-        
-        return reward_progress + reward_distance + reward_survival + reward_heading
 
-class UnifiedRewardv2(gym.RewardWrapper):
+class UnifiedRewardV1(gym.RewardWrapper):
+    """
+    `unf1`: unf with a linear centring penalty, -15 * |d| (0.3 at 2 cm, 1.5 at 10 cm).
+    """
     def __init__(self, env):
         super().__init__(env)
         self.wrong_lane_limit = -0.2
@@ -166,26 +104,77 @@ class UnifiedRewardv2(gym.RewardWrapper):
 
         if reward == -1000:
             return -10
-        
+
         sim = self.env.unwrapped
         try:
             lp = sim.get_lane_pos2(sim.cur_pos, sim.cur_angle)
         except Exception:
-            return -10.0 
+            return -10.0
 
         v = sim.speed
         reward_speed = 2.0 * v * lp.dot_dir
-        
-        
+
+
         reward_distance = -15.0 * np.abs(lp.dist)
-        
+
         reward_survival = 1.0 if v > 0.05 else -1.0
-        
+
         return reward_speed + reward_distance + reward_survival
+
+
+class UnifiedRewardV2(gym.RewardWrapper):
+    """
+    `unf2`:
+      progress  1.5 * v * dot_dir when moving, -0.5 when stopped
+      centring  free within 2 cm, then -5 * (1 - exp(-5 e^2)), e = (|d| - 0.02) / 0.2
+      heading   -2 * (1 - dot_dir)
+      survival  +1
+    """
+    def __init__(self, env):
+        super().__init__(env)
+        self.deadzone = 0.02
+        self.max_lane_deviation = 0.2
+
+    def reward(self, reward):
+
+        if reward == -1000:
+            return -10
+
+        sim = self.env.unwrapped
+        try:
+            lp = sim.get_lane_pos2(sim.cur_pos, sim.cur_angle)
+        except Exception:
+            return -10.0
+
+        v = sim.speed
+
+        cross_track_error = np.abs(lp.dist)
+
+        reward_progress = 1.5 * v * lp.dot_dir if v > 0.05 else -0.5
+
+
+        if cross_track_error <= self.deadzone:
+            reward_distance = 0.0
+        else:
+            effective_error = cross_track_error - self.deadzone
+            normalized_error = np.clip(effective_error / self.max_lane_deviation, 0.0, 1.0)
+
+            reward_distance = -5.0 * (1.0 - np.exp(-5.0 * (normalized_error ** 2)))
+
+        reward_heading = -2.0 * (1.0 - lp.dot_dir)
+
+        reward_survival = 1.0
+
+        return reward_progress + reward_distance + reward_survival + reward_heading
+
 
 class UnifiedRewardV3(gym.RewardWrapper):
     """
-    Handles: progress, cross-track, and heading.
+    `unf3`: progress, cross-track and heading.
+      progress     1.5 * v * dot_dir when moving, -0.5 when stopped
+      cross-track  free within 2 cm, then -2 * (1 - exp(-4 e^2)), e = (|d| - 0.02) / 0.18
+      heading      -4 * (|angle| / 40 deg)^2
+      survival     +1 when moving
     """
     def __init__(self, env,
                  k_speed=1.5,
@@ -228,127 +217,113 @@ class UnifiedRewardV3(gym.RewardWrapper):
         return r_speed + r_dist + r_heading + r_survival
 
 
-class UnifiedLineReward(gym.Wrapper):
+class AdaptiveRewardWrapper(gym.RewardWrapper):
     """
-    UnifiedReward plus a graded penalty for the robot body crossing the lane lines.
-
-    On tight right turns the wheels can clip the white line while the forward camera
-    still sees only road, so termination arrives without visual warning. This term
-    instead charges a cost that grows with how far the body's footprint is past the
-    line, starting `margin` before the paint, so the agent gets a dense, Markov signal
-    (it depends only on the current pose) and learns to keep clearance. Termination
-    itself is unchanged; use this instead of RecoveryTrainingWrapper.
-
-    Line positions come from the road texture: on a 0.585 m tile the white line's
-    inner edge sits 0.114 m right of the lane center, the yellow line's 0.104 m left.
-
-    Keep k_white + k_yellow below the ~1.5/step that centered driving earns: with gamma=0.99,
-    any routine state worth less than about -0.1/step makes the -10 termination the better
-    deal and the agent learns to crash early (return flat near zero).
+    `adp` (the thesis's r1): "race" weights on straights; in and before curves when driving CW,
+    "stabilisation" weights with a 5 cm target offset and heavier centring. Speed, alignment,
+    centring, heading and a +2 survival term. On the real robot it drove too close to the lane
+    edges.
     """
-    WHITE_EDGE = 0.114
-    YELLOW_EDGE = 0.104
-
-    def __init__(self, env, k_white=1.0, k_yellow=0.5, margin=0.0, line_scale=0.04):
+    def __init__(self, env):
         super().__init__(env)
-        self.wrong_lane_limit = 0.2
-        self.k_white = k_white
-        self.k_yellow = k_yellow
-        self.margin = margin          # start charging this far (m) before the paint
-        self.line_scale = line_scale  # excess (m) at which the penalty saturates
-        self._polylines = {}          # (i, j, curve index) -> sampled lane points and tangents
+        self.WRONG_LANE_LIMIT = - 0.12
 
-    def reset(self, **kwargs):
-        self._polylines.clear()  # the map may change between episodes (multimap)
-        return self.env.reset(**kwargs)
+    def reward(self, reward):
 
-    def step(self, action):
-        obs, reward, terminated, truncated, info = self.env.step(action)
-        reward, white_excess, yellow_excess = self._reward(reward)
-        info["line_excess_white"] = white_excess
-        info["line_excess_yellow"] = yellow_excess
-        return obs, reward, terminated, truncated, info
-
-    def _footprint_excess(self, sim):
-        """
-        Max distance (m) the robot is past the white / yellow boundary, measured at the points
-        termination checks (_valid_pose): both wheels and the front. Rectangle corners would
-        swing 2-3 cm further out with any heading error or on tight curves and penalize normal
-        centered driving.
-        """
-        from gym_duckietown.simulator import ROBOT_LENGTH, ROBOT_WIDTH, _actual_center, get_dir_vec, get_right_vec
-
-        angle = sim.cur_angle
-        center = _actual_center(sim.cur_pos, angle)
-        f = 0.5 * ROBOT_LENGTH * get_dir_vec(angle)
-        r = 0.5 * ROBOT_WIDTH * get_right_vec(angle)
-        corners = (center - r, center + r, center + f)
-
-        white_limit = self.WHITE_EDGE - self.margin
-        yellow_limit = self.YELLOW_EDGE - self.margin
-        dir_vec = 2.0 * f / ROBOT_LENGTH
-        white, yellow = 0.0, 0.0
-        for p in corners:
-            d = self._signed_lane_dist(sim, p, angle, dir_vec)
-            if d is None:
-                # Corner is over a non-drivable tile: the full line is already crossed
-                return self.line_scale, yellow
-            white = max(white, d - white_limit)
-            yellow = max(yellow, -d - yellow_limit)
-        return white, yellow
-
-    def _signed_lane_dist(self, sim, p, angle, dir_vec):
-        """
-        Signed distance from p to the lane curve sim.closest_curve_point would pick, using a cached
-        dense sampling of the curve (the recursive Bezier search is ~10x slower). Same sign as
-        get_lane_pos2: positive is RIGHT of the lane, toward the white line, despite that
-        function's comment. None when p is not on a drivable tile.
-        """
-        i, j = sim.get_grid_coords(p)
-        tile = sim._get_tile(i, j)
-        if tile is None or not tile["drivable"]:
-            return None
-        if tile["kind"] == "4way":  # direction-dependent curve choice, use the simulator's lookup
-            point, tangent = sim.closest_curve_point(p, angle)
-            return None if point is None else float(np.dot(p - point, np.cross(tangent, [0.0, 1.0, 0.0])))
-
-        curves = tile["curves"]
-        idx = int(np.argmax((curves[:, -1, :] - curves[:, 0, :]) @ dir_vec))
-        key = (i, j, idx)
-        if key not in self._polylines:
-            from gym_duckietown.graphics import bezier_point, bezier_tangent
-            ts = np.linspace(0.0, 1.0, 64)
-            pts = np.array([bezier_point(curves[idx], t) for t in ts])
-            normals = np.array([np.cross(bezier_tangent(curves[idx], t), [0.0, 1.0, 0.0]) for t in ts])
-            self._polylines[key] = (pts, normals)
-        pts, normals = self._polylines[key]
-        k = int(np.argmin(((pts - p) ** 2).sum(axis=1)))
-        return float(np.dot(p - pts[k], normals[k]))
-
-    def _reward(self, reward):
         if reward == -1000:
-            return -10.0, 0.0, 0.0
+            return -20
 
+        # Get internal simulator state for custom math
         sim = self.env.unwrapped
+        pos = sim.cur_pos
+        angle = sim.cur_angle
+        speed = sim.speed
+
         try:
-            lp = sim.get_lane_pos2(sim.cur_pos, sim.cur_angle)
+            lp = sim.get_lane_pos2(pos, angle)
         except Exception:
-            return -10.0, 0.0, 0.0
+            return -10.0
 
-        # --- UnifiedReward terms ---
-        v = sim.speed
-        reward_speed = 2.0 * v * lp.dot_dir
-        normalized = np.clip(np.abs(lp.dist) / self.wrong_lane_limit, 0.0, 1.0)
-        reward_distance = -4 * normalized**2
-        reward_survival = 1.0 if v > 0.05 else -1.0
 
-        # --- Line clearance ---
-        white, yellow = self._footprint_excess(sim)
-        reward_line = (-self.k_white * np.clip(white / self.line_scale, 0.0, 1.0)
-                       - self.k_yellow * np.clip(yellow / self.line_scale, 0.0, 1.0))
+        # Asymmetric Logic
+        coords = sim.get_grid_coords(pos) #
+        tile = sim._get_tile(*coords) #
+        tile_kind = tile["kind"] if tile else ""
+        direction = sim.episode_dir
 
-        return (reward_speed + reward_distance + reward_survival + reward_line,
-                max(white, 0.0), max(yellow, 0.0))
+        # Lookahead Logic
+        lookahead_dist = 0.1
+        dir_vec = np.array([np.cos(angle), 0, -np.sin(angle)]) # Based on get_dir_vec
+        lookahead_pos = pos + dir_vec * lookahead_dist
+
+        look_coords = sim.get_grid_coords(lookahead_pos)
+        look_tile = sim._get_tile(*look_coords)
+        look_kind = look_tile["kind"] if look_tile else ""
+
+        in_curve = "curve" in tile_kind
+        approaching_curve = "curve" in look_kind
+        in_danger_zone = (direction == "CW") and (approaching_curve or in_curve)
+
+
+
+        if in_danger_zone:
+            # Special "Stabilization" Values
+            speed_coeff = 1.0
+            dist_coeff = -15.0
+            target_offset = 0.05
+            alignment_k = 5.0
+        else:
+            # "Race Mode" for straights
+            speed_coeff = 2.5
+            dist_coeff = -10.0
+            target_offset = 0.0
+            alignment_k = 2.0
+
+        if speed < 0.05:
+            reward_speed = -1
+        else:
+            reward_speed = speed_coeff * speed * lp.dot_dir
+
+
+        reward_alignment = 0.5 + np.exp(alignment_k * (lp.dot_dir - 1.0)) # tanh like behaviour to add a higher gradint near 1
+
+        if lp.dist < self.WRONG_LANE_LIMIT:
+            dist_coeff = -50
+
+        reward_distance = dist_coeff * (lp.dist + target_offset) ** 2
+
+        reward_angle = -0.03 * np.abs(lp.angle_deg)
+
+        reward_survival = 2
+
+        total_reward = reward_speed + reward_alignment + reward_distance + reward_angle  + reward_survival
+
+        return total_reward
+
+
+# --reward-type -> wrapper. The keys name the runs and checkpoints (sac_vr<key>s<seed>_BEST), so
+# keep them stable: add a new key rather than change what an existing one computes.
+REWARDS = {
+    "unf": UnifiedReward,
+    "unfa": UnifiedAccuracyReward,
+    "unf1": UnifiedRewardV1,
+    "unf2": UnifiedRewardV2,
+    "unf3": UnifiedRewardV3,
+    "adp": AdaptiveRewardWrapper,
+}
+
+
+class DtRewardWrapper(gym.RewardWrapper):
+    """Legacy: clips the invalid-pose -1000 to -15. Not in REWARDS."""
+    def __init__(self, env):
+        super().__init__(env)
+
+    def reward(self, reward):
+        if reward == -1000:
+            reward = -15.0
+
+        return reward
+
 
 class AdditiveJerkPenalty(gym.Wrapper):
     """
@@ -360,9 +335,9 @@ class AdditiveJerkPenalty(gym.Wrapper):
         self.v_jerk_coeff = v_jerk_coeff
         self.omega_jerk_coeff = omega_jerk_coeff
         self.prev_action = np.zeros(env.action_space.shape)
-        
+
     def step(self, action):
-        
+
         v_curr, omega_curr = action
         v_prev, omega_prev = self.prev_action
 
@@ -378,12 +353,12 @@ class AdditiveJerkPenalty(gym.Wrapper):
         total_reward = reward + jerk_penalty
 
         return obs, total_reward, done, truncated, info
-    
+
     def reset(self, **kwargs):
 
         self.prev_action = np.zeros(self.env.action_space.shape)
         return self.env.reset(**kwargs)
-        
+
 
 def compute_hybrid_eval_reward(sim, current_action, prev_action, return_components=False):
     """
@@ -410,7 +385,7 @@ def compute_hybrid_eval_reward(sim, current_action, prev_action, return_componen
     max_deviation = 0.20
     r_lane = 1.0 - np.clip(np.abs(cte) / max_deviation, 0.0, 1.0)
 
-    max_expected_angle = 45.0 
+    max_expected_angle = 45.0
     r_heading = 1.0 - np.clip(np.abs(angle_deg) / max_expected_angle, 0.0, 1.0)
 
     delta_omega = current_action[1] - prev_action[1]

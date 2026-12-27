@@ -89,9 +89,25 @@ python matrix_eval/evaluate.py --models runs/sac_unf_s1_0310.cleanrl_model \
     --alternate-direction --episodes 6 --tag oval_mixed --show
 ```
 
-Each episode records its `direction` (`ccw`/`cw`), worked out from the spawn pose.
+Each episode records its `direction` (`ccw`/`cw`), worked out from the spawn pose, and the
+checkpoint's training `step`.
 `summary.json` gives each model an `overall` block and a `groups` block per robot and direction. Step logs
 go under `<model>/<vehicle>/`.
+
+### Evaluating a run along its training
+
+Training saves an actor-only snapshot every `--save-interval` steps (default 20k) to
+`runs/<run_name>/models/checkpoints/<run_name>__step<NNNNNNN>.cleanrl_model`. The file
+name repeats the run name, so the snapshots stay distinguishable when copied out of the
+run dir. A shell glob lists them in step order:
+
+```bash
+python matrix_eval/evaluate.py --gym --ema --episodes 4 --alternate-direction \
+    --models runs/sac__Oval-base__unf__1__1227_1830/models/checkpoints/*.cleanrl_model --tag base_s1
+```
+
+To screen many runs first, `scripts/sim2real_eval.py --manifest <sweep manifest> --kinds step
+--step-every 100000` ranks the snapshots in the gym simulator, which is much faster.
 
 `--show` opens a live window. It shows the camera frame, with the crop line at 1/3,
 next to the four stacked frames the policy actually receives, plus v/omega, wheel PWM,
@@ -119,7 +135,8 @@ The network shape is read from the checkpoint:
 - input: grayscale or RGB
 - resolution: 84 or 42 px
 
-Wrapper settings are **not** stored in the checkpoint. Pass the flags the run was
+Wrapper settings are **not** applied from the checkpoint. Checkpoints saved since Dec 2026
+record the training flags under `args`, older ones don't. Pass the flags the run was
 trained with:
 
 | training flag | eval flag | default |

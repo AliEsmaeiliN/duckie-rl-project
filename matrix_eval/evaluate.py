@@ -7,8 +7,11 @@ Start the engine + renderer first (see matrix_eval/README.md), then:
     python matrix_eval/evaluate.py --models ~/workspace/rl_models/sac_vr3.cleanrl_model \
         --episodes 5 --max-steps 1000
 
+    # a training run's 20k-step snapshots, in step order (the robot always applies EMA 0.8)
+    python matrix_eval/evaluate.py --ema --models runs/<run_name>/models/checkpoints/*.cleanrl_model
+
 Outputs go to matrix_eval/results/<timestamp>/:
-    episodes.csv            one row per (model, episode)
+    episodes.csv            one row per (model, episode), with the checkpoint's training step
     summary.json            per-model mean/std of each metric
     <model>/ep<k>.csv       per-step log (action, PWM, pose, lane offset, latency)
     <model>/trajectories.png  (when ground-truth pose is available)
@@ -319,7 +322,8 @@ def main(a: Args):
                     m, rows = run_episode(policy, robot, a, robot_dir, ep, view)
                     ep_metrics.append(m)
                     ep_rows.append(rows)
-                    all_rows.append({"model": policy.name, "robot": name, "episode": ep, **m})
+                    all_rows.append({"model": policy.name, "step": policy.spec.meta.get("global_step"),
+                                     "robot": name, "episode": ep, **m})
                     print(f"  {short(name)} {m['direction']:<3} ep{ep}: {m['termination']:<11} "
                           f"steps={m['steps']:<5} dist={m['distance_m']:.2f}m on_road={m['on_road_ratio']:.2f} "
                           f"|d|={m['mean_abs_lane_dist_m']:.3f}m |hdg|={m['mean_abs_heading_deg']:.1f}deg "

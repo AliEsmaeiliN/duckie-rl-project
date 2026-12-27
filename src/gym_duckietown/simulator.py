@@ -502,7 +502,12 @@ class Simulator(gym.Env):
         This also randomizes many environment parameters (domain randomization)
         """
         super().reset(seed=seed)
-        
+
+        # The GL calls below (lights) act on the current context: make it this env's. With several
+        # envs in one process (eval envs, SyncVectorEnv) it is the last one rendered otherwise, and
+        # this episode's lighting would land in that env's context
+        self.shadow_window.switch_to()
+
         # Step count since episode start
         self.step_count = 0
         self.timestamp = 0.0

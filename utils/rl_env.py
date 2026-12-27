@@ -6,7 +6,7 @@ from utils.wrappers.wrappers import *
 from utils.wrappers.observation_wrappers import *
 from utils.wrappers.action_wrappers import *
 from utils.wrappers.reward_wrappers import *
-from utils.wrappers.reward_wrappers import AdditiveJerkPenalty
+from utils.wrappers.reward_wrappers import AdditiveJerkPenalty, REWARDS
 
 
 class DuckieOvalEnv(Simulator):
@@ -84,21 +84,11 @@ class DuckieOvalEnv(Simulator):
         else:
             env = ImgWrapper(env) # Transpose to CHW
 
-        reward_registry = {
-            "unf": UnifiedReward,
-            "adp": AdaptiveRewardWrapper,
-            "unf1": UnifiedRewardv2,
-            "unf2": UnifiedRewardv1,
-            "unf3": UnifiedRewardV3,
-            "unfl": UnifiedLineReward,
-        }
+        if reward_type not in REWARDS:
+            raise ValueError(f"Unknown reward_type requested: {reward_type}. Choose from {list(REWARDS)}")
+        print(f"Using {REWARDS[reward_type].__name__} For the Reward Function")
 
-        if reward_type not in reward_registry:
-            raise ValueError(f"Unknown reward_type requested: {reward_type}. Choose from {list(reward_registry.keys())}")
-        else:
-            print(f"Using {reward_registry[reward_type].__name__} For the Reward Function")
-            
-        env = reward_registry[reward_type](env)
+        env = REWARDS[reward_type](env)
 
         if jerk_penalty:
             env = AdditiveJerkPenalty(env)

@@ -17,6 +17,8 @@ zuper-typing-z6==6.2.3
 protobuf==3.20.3
 absl-py==1.4.0
 wandb==0.13.11
+# wandb 0.13 calls sentry_sdk.Hub (gone in sentry-sdk 2) and imports pkg_resources (gone in setuptools 81)
+sentry-sdk<2
 moviepy==1.0.3
 imageio-ffmpeg==0.3.0
 opencv-python==4.10.0.84
@@ -35,6 +37,6 @@ carnivalmirror==0.6.2
 pyglet==1.5.27
 
 # CleanRL
-setuptools
+setuptools<81
 tensorboard
 tqdm

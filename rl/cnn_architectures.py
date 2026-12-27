@@ -66,7 +66,7 @@ class ImpalaCNNLN(nn.Module):
 
 class ImpalaCNN(nn.Module):
     """A more efficient, high-stride CNN for faster feature extraction."""
-    def __init__(self, in_channels=12, feature_dim=256, default_init=True, obs_shape=(12, 120, 160)):
+    def __init__(self, in_channels=12, feature_dim=256, default_init=True, obs_shape=(12, 84, 84)):
 
         super().__init__()
 
@@ -76,10 +76,14 @@ class ImpalaCNN(nn.Module):
         else:
             init_ = lambda m:m # no init, use pytorch default
 
-        self.main = nn.Sequential(
+        conv = [
             init_(nn.Conv2d(in_channels, 16, 8, stride=4)), nn.LeakyReLU(),
-            init_(nn.Conv2d(16, 32, 4, stride=2)), nn.LeakyReLU(), nn.Flatten(),
-            init_(nn.Linear(32 * 81, feature_dim)))
+            init_(nn.Conv2d(16, 32, 4, stride=2)), nn.LeakyReLU(), nn.Flatten()]
+        # Flattened size follows the input resolution: 84x84 -> 32*9*9, 42x42 -> 32*3*3.
+        # Same module indices as before (Linear is main.5), so old checkpoints load unchanged
+        with torch.no_grad():
+            flat_dim = nn.Sequential(*conv)(torch.zeros(1, in_channels, *obs_shape[-2:])).shape[1]
+        self.main = nn.Sequential(*conv, init_(nn.Linear(flat_dim, feature_dim)))
         
         num_params = sum(p.numel() for p in self.parameters())
         print(f"Num params of encoder: {num_params}")

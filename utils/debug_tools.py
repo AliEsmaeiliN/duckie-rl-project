@@ -370,6 +370,35 @@ class DuckiebotEvaluator:
         self.actor.train() 
         return risk_adjusted_score, avg_reward, std_reward, is_best, success_rate
 
+def _checkpoint_meta(step, args, env_params):
+    """What a checkpoint records besides the weights. `args` holds the training flags as plain
+    Python values, so loaders with weights_only=True still accept the file."""
+    return {
+        'global_step': step,
+        'env_id': args.env_id,
+        'run_notes': args.run_notes,
+        'env_params': env_params,
+        'args': {k: list(v) if isinstance(v, tuple) else v for k, v in vars(args).items()},
+    }
+
+
+def save_checkpoint(actor, step, run_name, args, env_params):
+    """
+    Actor-only snapshot for evaluating a run along its training (e.g. every 20k steps in the
+    Duckiematrix): runs/<run_name>/models/checkpoints/<run_name>__step<step>.cleanrl_model. The
+    file name repeats the run name, so it stays unique when copied out of the run dir. Same
+    format as save_models() without the critic: matrix_eval and scripts/sim2real_eval.py load
+    it. Not uploaded to wandb.
+    """
+    model_dir = os.path.join("runs", run_name, "models", "checkpoints")
+    os.makedirs(model_dir, exist_ok=True)
+    path = os.path.join(model_dir, f"{run_name}__step{step:07d}.cleanrl_model")
+    tmp = path + ".tmp"  # a run killed mid-write leaves no truncated checkpoint behind
+    torch.save({'actor_state_dict': actor.state_dict(), **_checkpoint_meta(step, args, env_params)}, tmp)
+    os.replace(tmp, path)
+    return path
+
+
 def save_models(actor, qf1=None, qf2=None, step=0, run_name="", args=None, env_params=None, suffix="", critic=None):
     """
     Saves the actor plus the critic: either `critic` (one module holding both Q-functions
@@ -395,10 +424,7 @@ def save_models(actor, qf1=None, qf2=None, step=0, run_name="", args=None, env_p
         'actor_state_dict': actor.state_dict(),
         **({'critic_state_dict': critic.state_dict()} if critic is not None else
            {'qf1_state_dict': qf1.state_dict(), 'qf2_state_dict': qf2.state_dict()}),
-        'global_step': step,
-        'env_id': args.env_id,
-        'run_notes': args.run_notes,
-        'env_params': env_params,
+        **_checkpoint_meta(step, args, env_params),
     }, model_path)
 
     if wandb.run is not None:

@@ -24,7 +24,7 @@ from rl.cnn_architectures import ImpalaCNN as cnn_encoder
 
 # Utilities
 from utils.rl_env import DuckieOvalEnv, update_curriculum_stage, make_vector_env
-from utils.debug_tools import save_models, DuckiebotEvaluator
+from utils.debug_tools import save_models, save_checkpoint, DuckiebotEvaluator
 from utils.shared_args import SharedDuckieArgs, pick_device
 
 # Target the specific logger used in the simulator
@@ -57,7 +57,7 @@ class Args(SharedDuckieArgs):
 def make_env(seed, idx, run_name, capture_video=False, action_smoothing=False, motion_blur=False, direction_lock=False,
              latency_rand=False, jerk_penalty=False, recovery_step=False, preprocessing=False, is_eval=False, **env_kwargs):
     # Read here, not in thunk: the thunk is sent to the env worker processes
-    direction, reward_type = args.direction, args.reward_type
+    direction, reward_type, downscaled = args.direction, args.reward_type, args.downscaled
 
     def thunk():
         render_mode = "rgb_array" if (capture_video and idx == 0) else None
@@ -76,6 +76,7 @@ def make_env(seed, idx, run_name, capture_video=False, action_smoothing=False, m
             
             direction=direction,
             reward_type=reward_type,
+            downscaled=downscaled,
             **env_kwargs
         )
         env.action_space.seed(seed)
@@ -341,6 +342,18 @@ if __name__ == "__main__":
 
     randomization_unlocked = False
 
+    def unlock_randomization(reason):
+        """Turns on the domain, camera and dynamics randomizations of the training envs (once)."""
+        global randomization_unlocked
+        print(f"\n[Curriculum] Step {global_step}: {reason}")
+        print("Unlocking all Visual, Camera, and Dynamics Randomizations simultaneously.")
+        envs.call("set_curriculum",
+                  domain_rand=args.domain_rand,
+                  camera_rand=args.camera_rand,
+                  dynamics_rand=args.dynamics_rand)
+        randomization_unlocked = True
+        writer.add_scalar("charts/randomization_unlocked_step", global_step, global_step)
+
 
     # Automatic entropy tuning
     if args.autotune:
@@ -502,6 +515,9 @@ if __name__ == "__main__":
                 )
             if args.curriculum_randomization:
                 update_curriculum_stage(envs=envs, global_step=global_step, args=args)
+                if (not randomization_unlocked and args.randomization_unlock_step is not None
+                        and global_step >= args.randomization_unlock_step):
+                    unlock_randomization(f"unlock step {args.randomization_unlock_step} reached before the performance gate")
             
             if every(args.eval_interval) and global_step >= args.start_evaluation:
                 score1, _, _, is_best_p, _ = evaluator_p.evaluate(
@@ -516,19 +532,12 @@ if __name__ == "__main__":
                     best_reward=best_eval_reward,
                     num_episodes=10
                 )
-                if not randomization_unlocked and score1 >= 450.0 and args.curriculum_randomization: 
-                    print(f"\n[Performance Gate] Peak Mastery Detected (Score: {score1:.2f}/500)!")
-                    print("Unlocking all Visual, Camera, and Dynamics Randomizations simultaneously.")
-                    
-                    envs.call("set_curriculum", 
-                            domain_rand=args.domain_rand, 
-                            camera_rand=args.camera_rand, 
-                            dynamics_rand=args.dynamics_rand)
-                    
-                    randomization_unlocked = True
+                if not randomization_unlocked and score1 >= 450.0 and args.curriculum_randomization:
+                    unlock_randomization(f"[Performance Gate] Peak Mastery Detected (Score: {score1:.2f})")
                 
                 writer.add_scalar("charts/risk_adjusted_score_perfect", score1, global_step)
                 writer.add_scalar("charts/risk_adjusted_score_imperfect", score2, global_step)
+                writer.add_scalar("charts/randomization_on", float(randomization_unlocked or not args.curriculum_randomization), global_step)
 
                 if is_best_imp and (success_rate >= 80.0):
                     best_eval_reward = score2
@@ -540,6 +549,10 @@ if __name__ == "__main__":
                         suffix=f"vr{args.reward_type}s{args.seed}_BEST"
                     )
 
+
+        # Actor snapshots along the training, to evaluate later (e.g. in the Duckiematrix)
+        if args.save_interval and global_step > 0 and every(args.save_interval):
+            save_checkpoint(actor, step=global_step, run_name=run_name, args=args, env_params=env_params)
 
         if global_step > 0 and every(100):
             window = time.perf_counter() - perf_window_start

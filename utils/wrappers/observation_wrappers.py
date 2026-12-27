@@ -123,7 +123,10 @@ class FastKinematicBlurWrapper(gym.ObservationWrapper):
     def observation(self, obs):
         sim = self.unwrapped
         v     = float(sim.speed) if hasattr(sim, 'speed') else 0.0
-        omega = float(sim.last_action[1]) if sim.last_action is not None else 0.0
+        # Body angular velocity (rad/s) of the DB18 model. sim.last_action holds the wheel PWMs
+        # [u_l, u_r], not omega: reading its [1] turned straight driving into sideways blur
+        state = getattr(sim, 'state', None)
+        omega = float(state.w) if state is not None else 0.0
 
         blur_y = v * self.v_scale
         blur_x = omega * self.omega_scale
